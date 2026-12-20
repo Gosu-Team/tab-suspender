@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Suspender - Free Up Memory & Boost Performance (Open Source)",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Suspend tabs to save memory and CPU by replacing them with lightweight pages",
   "permissions": [
     "tabs",

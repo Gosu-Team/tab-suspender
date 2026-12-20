@@ -3,8 +3,12 @@
 // Listen for tab removal events to clean up storage
 chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
   try {
-    // Check if this was a suspended tab and clean up its storage
-    await cleanupSuspendedTabStorage(tabId);
+    // A closing window (or a quitting browser) may be restored later with its
+    // suspended tabs, so keep their data. The periodic cleanup removes real orphans.
+    if (removeInfo.isWindowClosing) {
+      return;
+    }
+    await chrome.storage.local.remove(`suspended_${tabId}`);
   } catch (error) {
     console.error('Error cleaning up removed tab storage:', error);
   }
@@ -145,8 +149,39 @@ async function suspendTab(tabId) {
     await chrome.storage.local.set({ [`suspended_${tabId}`]: tabInfo });
     
   // Navigate to suspended page with timeout and retry
-    const suspendedUrl = chrome.runtime.getURL(`suspended/suspended.html?tabId=${tabId}`);
+    const suspendedUrl = buildSuspendedUrl(tabId, tabInfo);
   await updateTabWithTimeout(tabId, suspendedUrl);
+}
+
+// Build the suspended page URL. The original URL, title and favicon travel in the
+// hash so the page can restore itself without depending on chrome.storage, which
+// does not survive tab ID changes (browser restart, session restore, reopened tabs).
+function buildSuspendedUrl(pageId, tabInfo) {
+  const params = new URLSearchParams({
+    url: tabInfo.originalUrl,
+    title: tabInfo.title || ''
+  });
+  // Skip huge data: favicons to keep the URL short
+  if (tabInfo.favicon && tabInfo.favicon.length < 2000) {
+    params.set('favicon', tabInfo.favicon);
+  }
+  return chrome.runtime.getURL(`suspended/suspended.html?tabId=${pageId}#${params.toString()}`);
+}
+
+// Read the original URL of a suspended tab: from its URL hash, else from storage
+async function getOriginalUrlForSuspendedTab(tab) {
+  const url = new URL(tab.url);
+  const fromHash = new URLSearchParams(url.hash.slice(1)).get('url');
+  const pageId = url.searchParams.get('tabId');
+  const storageKey = pageId ? `suspended_${pageId}` : null;
+  if (fromHash) {
+    return { originalUrl: fromHash, storageKey };
+  }
+  if (!storageKey) {
+    return { originalUrl: null, storageKey };
+  }
+  const stored = (await chrome.storage.local.get(storageKey))[storageKey];
+  return { originalUrl: stored ? stored.originalUrl : null, storageKey };
 }
 
 // Helper function to update tab with timeout and retry logic
@@ -183,11 +218,9 @@ async function updateTabWithTimeout(tabId, url, maxRetries = 3, timeoutMs = 5000
 // Create context menu and cleanup on startup/install
 chrome.runtime.onStartup.addListener(() => {
   createContextMenu();
-  cleanupOldSuspendedTabs();
 });
 chrome.runtime.onInstalled.addListener(() => {
   createContextMenu();
-  cleanupOldSuspendedTabs();
 });
 
 // Create context menu for backup and bulk operations
@@ -453,7 +486,7 @@ async function recreateSuspendedTabs() {
       try {
         // Generate a unique ID for the suspended page
         const suspendedPageId = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-        const suspendedUrl = chrome.runtime.getURL(`suspended/suspended.html?tabId=${suspendedPageId}`);
+        const suspendedUrl = buildSuspendedUrl(suspendedPageId, tabInfo);
         
         // Store data with the suspended page ID
         const suspendedPageKey = `suspended_${suspendedPageId}`;
@@ -723,30 +756,20 @@ async function unsuspendAllTabs() {
     
     for (const tab of tabs) {
       try {
-        // Get the tab ID from the suspended page URL
-        const url = new URL(tab.url);
-        const tabId = url.searchParams.get('tabId');
+        const { originalUrl, storageKey } = await getOriginalUrlForSuspendedTab(tab);
         
-        if (!tabId) {
-          errors.push(`${tab.title || 'Unknown'}: No tab ID found`);
-          continue;
-        }
-        
-        // Get original URL from storage
-        const storageKey = `suspended_${tabId}`;
-        const result = await chrome.storage.local.get(storageKey);
-        const tabInfo = result[storageKey];
-        
-        if (!tabInfo || !tabInfo.originalUrl) {
+        if (!originalUrl) {
           errors.push(`${tab.title || 'Unknown'}: No original URL found`);
           continue;
         }
         
         // Navigate to original URL
-        await chrome.tabs.update(tab.id, { url: tabInfo.originalUrl });
+        await chrome.tabs.update(tab.id, { url: originalUrl });
         
         // Clean up storage
-        await chrome.storage.local.remove(storageKey);
+        if (storageKey) {
+          await chrome.storage.local.remove(storageKey);
+        }
         
         unsuspendedCount++;
         
@@ -768,70 +791,6 @@ async function unsuspendAllTabs() {
   } catch (error) {
     console.error('Error unsuspending all tabs:', error);
     throw error;
-  }
-}
-
-// Clean up storage when a suspended tab is closed
-async function cleanupSuspendedTabStorage(closedTabId) {
-  try {
-    // Method 1: Check for direct storage key (old format: suspended_${tabId})
-    const directStorageKey = `suspended_${closedTabId}`;
-    const directResult = await chrome.storage.local.get(directStorageKey);
-    if (directResult[directStorageKey]) {
-      await chrome.storage.local.remove(directStorageKey);
-      console.log(`Cleaned up storage for closed suspended tab (direct): ${closedTabId}`);
-      return;
-    }
-
-    // Method 2: Check if any suspended storage entries are orphaned
-    // Get all storage keys to find suspended entries
-    const allStorage = await chrome.storage.local.get();
-    const suspendedKeys = Object.keys(allStorage).filter(key => 
-      key.startsWith('suspended_') && 
-      !key.includes('backup_') && 
-      allStorage[key].originalUrl
-    );
-
-    if (suspendedKeys.length === 0) {
-      return;
-    }
-
-    // Get all current tabs to see which suspended tabs still exist
-    const allTabs = await chrome.tabs.query({});
-    const activeSuspendedPageIds = new Set();
-
-    // Extract suspended page IDs from currently open suspended tabs
-    for (const tab of allTabs) {
-      if (tab.url && tab.url.includes('/suspended/suspended.html')) {
-        try {
-          const url = new URL(tab.url);
-          const suspendedPageId = url.searchParams.get('tabId');
-          if (suspendedPageId) {
-            activeSuspendedPageIds.add(`suspended_${suspendedPageId}`);
-          }
-        } catch (urlError) {
-          // Ignore malformed URLs
-        }
-      }
-    }
-
-    // Remove storage entries for suspended tabs that no longer exist
-    let cleanedCount = 0;
-    for (const storageKey of suspendedKeys) {
-      if (!activeSuspendedPageIds.has(storageKey)) {
-        // This storage entry has no corresponding open tab
-        await chrome.storage.local.remove(storageKey);
-        cleanedCount++;
-        console.log(`Cleaned up orphaned suspended tab storage: ${storageKey}`);
-      }
-    }
-
-    if (cleanedCount > 0) {
-      console.log(`Cleaned up ${cleanedCount} orphaned suspended tab storage entries`);
-    }
-
-  } catch (error) {
-    console.error('Error cleaning up suspended tab storage:', error);
   }
 }
 
@@ -896,14 +855,9 @@ async function cleanupOldSuspendedTabs() {
   }
 }
 
-// Run cleanup when extension starts and then periodically
-chrome.runtime.onStartup.addListener(() => {
-  cleanupOldSuspendedTabs();
-});
-
+// Clean up periodically. Not at startup: session restore has not recreated the
+// suspended tabs yet at that point, so every entry would look orphaned.
 chrome.runtime.onInstalled.addListener(() => {
-  cleanupOldSuspendedTabs();
-  
   // Set up periodic cleanup every 6 hours
   chrome.alarms.create('cleanupSuspendedTabs', {
     delayInMinutes: 360, // 6 hours
