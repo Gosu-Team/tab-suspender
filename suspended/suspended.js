@@ -1,40 +1,46 @@
 // Minimal JavaScript for suspended page
 (async function() {
-  // Get tab ID from URL parameters
+  // The suspended URL carries everything needed to restore the tab in its hash
+  // (#url=...&title=...&favicon=...), so the page keeps working after browser
+  // restarts, session restore, "reopen closed tab" and back/forward navigation.
+  // chrome.storage is only a fallback for tabs suspended by older versions.
   const urlParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.slice(1));
   const tabId = urlParams.get('tabId');
-  
-  if (!tabId) {
-    showError('Invalid suspended page');
-    return;
-  }
-  
+  const storageKey = tabId ? `suspended_${tabId}` : null;
+
   try {
-    // Retrieve tab information from storage
-    const storageKey = `suspended_${tabId}`;
-    const result = await chrome.storage.local.get(storageKey);
-    const tabInfo = result[storageKey];
-    
-    if (!tabInfo) {
-      // Try waiting a bit and retrying once (in case of timing issues)
-      console.warn('Tab information not found on first try, retrying after delay...');
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      
-      const retryResult = await chrome.storage.local.get(storageKey);
-      const retryTabInfo = retryResult[storageKey];
-      
-      if (!retryTabInfo) {
-        // Debug: Show what keys exist in storage
-        console.error('Tab information not found for key:', storageKey);
-        console.error('Available storage keys:', Object.keys(await chrome.storage.local.get()));
-        showError(`Tab information not found (ID: ${tabId}). This may be a corrupted suspended tab.`);
-        return;
+    let tabInfo = null;
+
+    if (hashParams.get('url')) {
+      tabInfo = {
+        originalUrl: hashParams.get('url'),
+        title: hashParams.get('title') || hashParams.get('url'),
+        favicon: hashParams.get('favicon') || ''
+      };
+    } else if (storageKey) {
+      tabInfo = (await chrome.storage.local.get(storageKey))[storageKey];
+      if (!tabInfo) {
+        // Retry once in case the background write has not landed yet
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        tabInfo = (await chrome.storage.local.get(storageKey))[storageKey];
       }
-      
-      // If retry succeeded, use the retry data
-      tabInfo = retryTabInfo;
+    } else {
+      showError('Invalid suspended page');
+      return;
     }
-    
+
+    if (!tabInfo || !tabInfo.originalUrl) {
+      console.error('Tab information not found for key:', storageKey);
+      showError(`The original address of this tab was lost (ID: ${tabId}).`);
+      return;
+    }
+
+    if (/^\s*javascript:/i.test(tabInfo.originalUrl)) {
+      showError('Refusing to restore an unsafe address');
+      return;
+    }
+
     // Update page with saved information
     document.title = tabInfo.title + ' - Suspended';
     
@@ -88,14 +94,12 @@
     // Handle unsuspend functionality
     const unsuspendAction = async () => {
       try {
-        // Navigate to original URL
-        window.location.href = tabInfo.originalUrl;
-        
-        // Clean up storage (will happen even if navigation fails)
-        setTimeout(() => {
-          chrome.storage.local.remove(storageKey);
-        }, 100);
-        
+        if (storageKey) {
+          await chrome.storage.local.remove(storageKey).catch(() => {});
+        }
+        // replace() so the suspended page does not stay in the tab's history:
+        // otherwise the Back button returns to a suspended page.
+        window.location.replace(tabInfo.originalUrl);
       } catch (error) {
         showError('Failed to restore tab');
         console.error('Error unsuspending:', error);
@@ -126,14 +130,32 @@ function showError(message) {
   const container = document.querySelector('.content');
   const errorEl = document.createElement('div');
   errorEl.className = 'error';
-  errorEl.innerHTML = `
-    <p>${message}</p>
-    <button onclick="window.location.reload()" class="retry-btn">
-      Retry Loading
-    </button>
-  `;
+
+  const text = document.createElement('p');
+  text.textContent = message;
+  errorEl.appendChild(text);
+
+  // Inline onclick handlers are blocked by the extension CSP, so wire these up here
+  const addButton = (label, onClick) => {
+    const btn = document.createElement('button');
+    btn.className = 'retry-btn';
+    btn.textContent = label;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onClick();
+    });
+    errorEl.appendChild(btn);
+  };
+
+  // The page that was suspended is normally the previous history entry
+  if (window.history.length > 1) {
+    addButton('Go back to the original page', () => window.history.back());
+  }
+  addButton('Retry Loading', () => window.location.reload());
+
   container.appendChild(errorEl);
-  
+
+  document.getElementById('title').textContent = 'Tab Suspended';
   // Hide unsuspend button on error
   document.getElementById('unsuspendBtn').style.display = 'none';
-} 
+}
